@@ -99,6 +99,8 @@ public:
   int threads;
   int sockets;
   int threads_per_socket;
+  std::vector<int> numa_nodes;
+  std::vector<int> worker_cpus;
 
   size_t edge_data_size;
   size_t unit_size;
@@ -141,9 +143,42 @@ public:
   MessageBuffer *** recv_buffer; // MessageBuffer* [partitions] [sockets]; numa-aware
 
   Graph() {
-    threads = numa_num_configured_cpus();
-    sockets = numa_num_configured_nodes();
+    assert(numa_available() != -1);
+    struct bitmask * cpus = numa_allocate_cpumask();
+    assert(cpus != NULL);
+    assert(numa_sched_getaffinity(0, cpus) >= 0);
+    std::vector<int> affinity_cpus;
+    for (unsigned int cpu = 0; cpu < cpus->size; cpu++) {
+      if (!numa_bitmask_isbitset(cpus, cpu)) continue;
+      affinity_cpus.push_back(cpu);
+      int node = numa_node_of_cpu(cpu);
+      assert(node >= 0);
+      bool found = false;
+      for (int known_node : numa_nodes) {
+        if (known_node == node) found = true;
+      }
+      if (!found) numa_nodes.push_back(node);
+    }
+    numa_bitmask_free(cpus);
+    threads = affinity_cpus.size();
+    sockets = numa_nodes.size();
+    assert(threads > 0 && sockets > 0 && threads % sockets == 0);
     threads_per_socket = threads / sockets;
+    // Keep logical thread IDs grouped by NUMA node, as the graph partitioning
+    // code expects, while retaining the exact CPUs assigned to this MPI rank.
+    // Binding only to a node would expand a 12-CPU rank to every CPU on that
+    // node and make co-located ranks overlap at the N=6/8 baseline points.
+    for (int node : numa_nodes) {
+      int cpus_on_node = 0;
+      for (int cpu : affinity_cpus) {
+        if (numa_node_of_cpu(cpu) == node) {
+          worker_cpus.push_back(cpu);
+          cpus_on_node++;
+        }
+      }
+      assert(cpus_on_node == threads_per_socket);
+    }
+    assert((int)worker_cpus.size() == threads);
 
     init();
   }
@@ -156,22 +191,22 @@ public:
     return thread_id % threads_per_socket;
   }
 
+  inline int get_numa_node_id(int socket_id) {
+    return numa_nodes[socket_id];
+  }
+
   void init() {
     edge_data_size = std::is_same<EdgeData, Empty>::value ? 0 : sizeof(EdgeData);
     unit_size = sizeof(VertexId) + edge_data_size;
     edge_unit_size = sizeof(VertexId) + unit_size;
 
-    assert( numa_available() != -1 );
     assert( sizeof(unsigned long) == 8 ); // assume unsigned long is 64-bit
 
-    char nodestring[sockets*2+1];
-    nodestring[0] = '0';
-    for (int s_i=1;s_i<sockets;s_i++) {
-      nodestring[s_i*2-1] = ',';
-      nodestring[s_i*2] = '0'+s_i;
-    }
-    struct bitmask * nodemask = numa_parse_nodestring(nodestring);
+    struct bitmask * nodemask = numa_allocate_nodemask();
+    assert(nodemask != NULL);
+    for (int node : numa_nodes) numa_bitmask_setbit(nodemask, node);
     numa_set_interleave_mask(nodemask);
+    numa_free_nodemask(nodemask);
 
     omp_set_dynamic(0);
     omp_set_num_threads(threads);
@@ -179,16 +214,23 @@ public:
     local_send_buffer_limit = 16;
     local_send_buffer = new MessageBuffer * [threads];
     for (int t_i=0;t_i<threads;t_i++) {
-      thread_state[t_i] = (ThreadState*)numa_alloc_onnode( sizeof(ThreadState), get_socket_id(t_i));
-      local_send_buffer[t_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), get_socket_id(t_i));
-      local_send_buffer[t_i]->init(get_socket_id(t_i));
+      int node = get_numa_node_id(get_socket_id(t_i));
+      thread_state[t_i] = (ThreadState*)numa_alloc_onnode( sizeof(ThreadState), node);
+      local_send_buffer[t_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), node);
+      local_send_buffer[t_i]->init(node);
     }
-    #pragma omp parallel for
-    for (int t_i=0;t_i<threads;t_i++) {
-      int s_i = get_socket_id(t_i);
-      assert(numa_run_on_node(s_i)==0);
+    #pragma omp parallel
+    {
+      int t_i = omp_get_thread_num();
+      assert(t_i < threads);
+      struct bitmask * thread_cpu = numa_allocate_cpumask();
+      assert(thread_cpu != NULL);
+      numa_bitmask_clearall(thread_cpu);
+      numa_bitmask_setbit(thread_cpu, worker_cpus[t_i]);
+      assert(numa_sched_setaffinity(0, thread_cpu) >= 0);
+      numa_bitmask_free(thread_cpu);
       #ifdef PRINT_DEBUG_MESSAGES
-      // printf("thread-%d bound to socket-%d\n", t_i, s_i);
+      // printf("thread-%d bound to cpu-%d\n", t_i, worker_cpus[t_i]);
       #endif
     }
     #ifdef PRINT_DEBUG_MESSAGES
@@ -204,10 +246,11 @@ public:
       send_buffer[i] = new MessageBuffer * [sockets];
       recv_buffer[i] = new MessageBuffer * [sockets];
       for (int s_i=0;s_i<sockets;s_i++) {
-        send_buffer[i][s_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), s_i);
-        send_buffer[i][s_i]->init(s_i);
-        recv_buffer[i][s_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), s_i);
-        recv_buffer[i][s_i]->init(s_i);
+        int node = get_numa_node_id(s_i);
+        send_buffer[i][s_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), node);
+        send_buffer[i][s_i]->init(node);
+        recv_buffer[i][s_i] = (MessageBuffer*)numa_alloc_onnode( sizeof(MessageBuffer), node);
+        recv_buffer[i][s_i]->init(node);
       }
     }
 
@@ -231,14 +274,14 @@ public:
     char * array = (char *)mmap(NULL, sizeof(T) * vertices, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     assert(array!=NULL);
     for (int s_i=0;s_i<sockets;s_i++) {
-      numa_tonode_memory(array + sizeof(T) * local_partition_offset[s_i], sizeof(T) * (local_partition_offset[s_i+1] - local_partition_offset[s_i]), s_i);
+      numa_tonode_memory(array + sizeof(T) * local_partition_offset[s_i], sizeof(T) * (local_partition_offset[s_i+1] - local_partition_offset[s_i]), get_numa_node_id(s_i));
     }
     return (T*)array;
   }
 
   // deallocate a vertex array
   template<typename T>
-  T * dealloc_vertex_array(T * array) {
+  void dealloc_vertex_array(T * array) {
     numa_free(array, sizeof(T) * vertices);
   }
 
@@ -509,7 +552,7 @@ public:
     for (int s_i=0;s_i<sockets;s_i++) {
       outgoing_adj_bitmap[s_i] = new Bitmap (vertices);
       outgoing_adj_bitmap[s_i]->clear();
-      outgoing_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), s_i);
+      outgoing_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_dst([&](){
@@ -612,7 +655,7 @@ public:
           compressed_outgoing_adj_vertices[s_i] += 1;
         }
       }
-      compressed_outgoing_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_outgoing_adj_vertices[s_i] + 1) , s_i );
+      compressed_outgoing_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_outgoing_adj_vertices[s_i] + 1) , get_numa_node_id(s_i) );
       compressed_outgoing_adj_index[s_i][0].index = 0;
       EdgeId last_e_i = 0;
       compressed_outgoing_adj_vertices[s_i] = 0;
@@ -633,7 +676,7 @@ public:
       #ifdef PRINT_DEBUG_MESSAGES
       printf("part(%d) E_%d has %lu symmetric edges\n", partition_id, s_i, outgoing_edges[s_i]);
       #endif
-      outgoing_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * outgoing_edges[s_i], s_i);
+      outgoing_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * outgoing_edges[s_i], get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_dst([&](){
@@ -931,7 +974,7 @@ public:
     for (int s_i=0;s_i<sockets;s_i++) {
       outgoing_adj_bitmap[s_i] = new Bitmap (vertices);
       outgoing_adj_bitmap[s_i]->clear();
-      outgoing_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), s_i);
+      outgoing_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_dst([&](){
@@ -1019,7 +1062,7 @@ public:
           compressed_outgoing_adj_vertices[s_i] += 1;
         }
       }
-      compressed_outgoing_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_outgoing_adj_vertices[s_i] + 1) , s_i );
+      compressed_outgoing_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_outgoing_adj_vertices[s_i] + 1) , get_numa_node_id(s_i) );
       compressed_outgoing_adj_index[s_i][0].index = 0;
       EdgeId last_e_i = 0;
       compressed_outgoing_adj_vertices[s_i] = 0;
@@ -1040,7 +1083,7 @@ public:
       #ifdef PRINT_DEBUG_MESSAGES
       printf("part(%d) E_%d has %lu sparse mode edges\n", partition_id, s_i, outgoing_edges[s_i]);
       #endif
-      outgoing_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * outgoing_edges[s_i], s_i);
+      outgoing_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * outgoing_edges[s_i], get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_dst([&](){
@@ -1129,7 +1172,7 @@ public:
     for (int s_i=0;s_i<sockets;s_i++) {
       incoming_adj_bitmap[s_i] = new Bitmap (vertices);
       incoming_adj_bitmap[s_i]->clear();
-      incoming_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), s_i);
+      incoming_adj_index[s_i] = (EdgeId*)numa_alloc_onnode(sizeof(EdgeId) * (vertices+1), get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_src([&](){
@@ -1216,7 +1259,7 @@ public:
           compressed_incoming_adj_vertices[s_i] += 1;
         }
       }
-      compressed_incoming_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_incoming_adj_vertices[s_i] + 1) , s_i );
+      compressed_incoming_adj_index[s_i] = (CompressedAdjIndexUnit*)numa_alloc_onnode( sizeof(CompressedAdjIndexUnit) * (compressed_incoming_adj_vertices[s_i] + 1) , get_numa_node_id(s_i) );
       compressed_incoming_adj_index[s_i][0].index = 0;
       EdgeId last_e_i = 0;
       compressed_incoming_adj_vertices[s_i] = 0;
@@ -1237,7 +1280,7 @@ public:
       #ifdef PRINT_DEBUG_MESSAGES
       printf("part(%d) E_%d has %lu dense mode edges\n", partition_id, s_i, incoming_edges[s_i]);
       #endif
-      incoming_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * incoming_edges[s_i], s_i);
+      incoming_adj_list[s_i] = (AdjUnit<EdgeData>*)numa_alloc_onnode(unit_size * incoming_edges[s_i], get_numa_node_id(s_i));
     }
     {
       std::thread recv_thread_src([&](){
@@ -1869,4 +1912,3 @@ public:
 };
 
 #endif
-
