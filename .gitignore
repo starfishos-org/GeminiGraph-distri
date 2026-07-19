@@ -27,3 +27,10 @@
 *.exe
 *.out
 *.app
+
+# Built toolkit binaries (sources under toolkits/*.cpp stay tracked)
+/toolkits/bc
+/toolkits/bfs
+/toolkits/cc
+/toolkits/pagerank
+/toolkits/sssp
